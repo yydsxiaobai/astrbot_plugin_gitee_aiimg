@@ -7,7 +7,7 @@ author: 木有知、Zhalslar
 astrbot_version: ">=4.16.0,<5"
 support_platforms:
   - aiocqhttp
-repo: https://github.com/muyouzhi6/astrbot_plugin_gitee_aiimg
+repo: https://github.com/yydsxiaobai/astrbot_plugin_gitee_aiimg
 
 
 
