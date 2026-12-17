@@ -64,7 +64,7 @@ from .core.face_lock import (
 from .core.draw_service import ImageDrawService
 from .core.dynamic_access import DynamicAccessStore
 from .core.edit_router import EditRouter
-from .core.emoji_feedback import mark_failed, mark_processing, mark_success
+from .core.emoji_feedback import EmojiID, mark_failed, mark_processing, mark_success
 from .core.gitee_sizes import (
     GITEE_SUPPORTED_RATIOS,
     normalize_size_text,
@@ -1141,6 +1141,78 @@ class GiteeAIImagePlugin(Star):
         digest = hashlib.sha256(plain.encode("utf-8")).hexdigest() if plain else ""
         return plain, digest
 
+    def _is_background_silent_ack_enabled(self) -> bool:
+        bg_conf = self._get_feature("background_llm_image")
+        return self._as_bool(bg_conf.get("silent_ack", True), default=True)
+
+    async def _mark_background_source_emoji(
+        self, target: TaskDeliveryTarget, emoji_id: int
+    ) -> None:
+        raw_id = str(getattr(target, "source_message_id", "") or "").strip()
+        if not raw_id or not raw_id.isdigit():
+            return
+        adapter = self.context.get_platform_inst(target.platform_id)
+        bot = getattr(adapter, "bot", None)
+        if bot is None or not hasattr(bot, "set_msg_emoji_like"):
+            return
+        try:
+            await bot.set_msg_emoji_like(
+                message_id=int(raw_id),
+                emoji_id=emoji_id,
+                emoji_type="1",
+                set=True,
+            )
+        except Exception as exc:
+            logger.debug(
+                "[emoji_feedback] 后台贴表情失败: message_id=%s emoji_id=%s err=%s",
+                raw_id,
+                emoji_id,
+                exc,
+            )
+
+    async def _suppress_silent_background_ack_if_needed(
+        self, event: AstrMessageEvent
+    ) -> bool:
+        ack_task_id = str(event.get_extra("_gitee_bg_ack_task_id", "") or "")
+        if not ack_task_id:
+            return False
+        if str(event.get_extra("_gitee_bg_task_id", "") or ""):
+            return False
+        silent_extra = event.get_extra("_gitee_bg_ack_silent", None)
+        silent_ack = (
+            self._is_background_silent_ack_enabled()
+            if silent_extra is None
+            else bool(silent_extra)
+        )
+        if not silent_ack:
+            return False
+        already_suppressed = bool(event.get_extra("_gitee_bg_ack_suppressed", False))
+        result = event.get_result()
+        if result is not None and isinstance(getattr(result, "chain", None), list):
+            result.chain.clear()
+        event.set_extra("_gitee_bg_ack_suppressed", True)
+        event.stop_event()
+        manager = getattr(self, "background_tasks", None)
+        if manager is not None:
+            try:
+                record = await manager.get_task(ack_task_id)
+                if record is not None and record.get("ack_state") != "suppressed":
+                    await manager.mark_ack(ack_task_id, "suppressed")
+            except BackgroundTaskError:
+                pass
+        if not already_suppressed:
+            logger.info(
+                "[background-image] suppressed pre-image ack reply: task=%s",
+                ack_task_id,
+            )
+        return True
+
+    @filter.on_decorating_result(priority=1000)
+    async def suppress_silent_background_ack(self, event: AstrMessageEvent) -> None:
+        """Suppress pre-image acceptance text before downstream decorators run."""
+
+        await self._suppress_silent_background_ack_if_needed(event)
+
     @filter.on_decorating_result()
     async def decorate_background_task_result(self, event: AstrMessageEvent) -> None:
         """Ensure accepted events contain text and suppress empty completions.
@@ -1151,6 +1223,8 @@ class GiteeAIImagePlugin(Star):
 
         manager = getattr(self, "background_tasks", None)
         if manager is None:
+            return
+        if await self._suppress_silent_background_ack_if_needed(event):
             return
         ack_task_id = str(event.get_extra("_gitee_bg_ack_task_id", "") or "")
         completion_task_id = str(event.get_extra("_gitee_bg_task_id", "") or "")
@@ -1208,6 +1282,11 @@ class GiteeAIImagePlugin(Star):
         ack_task_id = str(event.get_extra("_gitee_bg_ack_task_id", "") or "")
         token = str(event.get_extra("_gitee_bg_notification_token", "") or "")
         if not ack_task_id and not token:
+            return
+        if not token and (
+            bool(event.get_extra("_gitee_bg_ack_suppressed", False))
+            or await self._suppress_silent_background_ack_if_needed(event)
+        ):
             return
         if bool(event.get_extra("_gitee_bg_transport_probe_armed", False)):
             return
@@ -1293,7 +1372,10 @@ class GiteeAIImagePlugin(Star):
             setattr(event, "send", original_send)
 
         ack_task_id = str(event.get_extra("_gitee_bg_ack_task_id", "") or "")
-        if ack_task_id:
+        ack_suppressed = bool(event.get_extra("_gitee_bg_ack_suppressed", False)) or bool(
+            event.get_extra("_gitee_bg_ack_silent", False)
+        )
+        if ack_task_id and not ack_suppressed:
             try:
                 await manager.mark_ack(
                     ack_task_id,
@@ -1316,7 +1398,7 @@ class GiteeAIImagePlugin(Star):
                     hashlib.sha256(token.encode()).hexdigest()[:12],
                 )
 
-        if ack_task_id or token:
+        if (ack_task_id and not ack_suppressed) or token:
             logger.info(
                 "[background-image] result confirmation: kind=%s task=%s "
                 "probe_armed=%s probe_ok=%s probe_successes=%s probe_failures=%s "
@@ -5217,6 +5299,7 @@ class GiteeAIImagePlugin(Star):
                 target.source_message_id,
                 normalized_args,
             )
+            silent_ack = self._is_background_silent_ack_enabled()
             record = {
                 "task_id": task_id,
                 "task_kind": "single",
@@ -5248,6 +5331,7 @@ class GiteeAIImagePlugin(Star):
                 "image_generated": False,
                 "image_sent": False,
                 "delivery_state": "not_started",
+                "ack_state": "suppressed" if silent_ack else "pending",
                 "items": [],
                 "reset_epoch": 0,
             }
@@ -5277,8 +5361,10 @@ class GiteeAIImagePlugin(Star):
                     ),
                 )
 
+            await mark_processing(event)
             event.set_extra("_gitee_bg_ack_task_id", task_id)
             event.set_extra("_gitee_bg_ack_token", stored.get("ack_token", ""))
+            event.set_extra("_gitee_bg_ack_silent", silent_ack)
             response = {
                 "status": "accepted",
                 "task_id": task_id,
@@ -5290,7 +5376,12 @@ class GiteeAIImagePlugin(Star):
                     stored.get("effective_prompt") or effective_prompt
                 ),
                 "message": (
-                    "The image task is running in the background. Respond naturally "
+                    "The image task was silently accepted and is running in the "
+                    "background. Do not call send_message_to_user and do not reply "
+                    "to the user yet; end this turn immediately with minimal or "
+                    "empty output. You will respond naturally after the image is sent."
+                    if silent_ack
+                    else "The image task is running in the background. Respond naturally "
                     "as yourself, tell the user it is underway, and say they can "
                     "continue chatting. Do not imply that the image is finished."
                 ),
@@ -5619,6 +5710,7 @@ class GiteeAIImagePlugin(Star):
                     },
                     queue_notification=True,
                 )
+                await self._mark_background_source_emoji(target, EmojiID.FAILED)
                 await self._dispatch_background_completion(manager, record, target)
                 return
 
@@ -5639,6 +5731,7 @@ class GiteeAIImagePlugin(Star):
                 task_id=task_id,
             )
             await self._save_last_image_task_meta(delivery_event, task_meta)
+            await self._mark_background_source_emoji(target, EmojiID.SUCCESS)
             record = await manager.transition(
                 task_id,
                 "completed",
@@ -5692,6 +5785,7 @@ class GiteeAIImagePlugin(Star):
                     },
                     queue_notification=True,
                 )
+                await self._mark_background_source_emoji(target, EmojiID.FAILED)
                 await self._dispatch_background_completion(manager, record, target)
         finally:
             await manager.cleanup_task_files(task_id)
@@ -5964,13 +6058,19 @@ class GiteeAIImagePlugin(Star):
             event.set_extra("_gitee_bg_task_id", str(record.get("task_id") or ""))
             event.set_extra("_gitee_bg_notification_token", token)
             event.set_extra("_gitee_bg_notification_attempt", attempt_id)
+            completion_prompt = (
+                "An image task has reached a terminal state. Use the temporary "
+                "background task facts injected by the Gitee image plugin. Respond "
+                "once, naturally in your existing persona, to the original requester. "
+                "Do not call image tools and do not claim delivery beyond the recorded facts."
+            )
+            if str(record.get("ack_state") or "") == "suppressed":
+                completion_prompt += (
+                    " No pre-reply was sent when the request was accepted, so respond "
+                    "naturally now as your direct reply after the image."
+                )
             request = event.request_llm(
-                prompt=(
-                    "An image task has reached a terminal state. Use the temporary "
-                    "background task facts injected by the Gitee image plugin. Respond "
-                    "once, naturally in your existing persona, to the original requester. "
-                    "Do not call image tools and do not claim delivery beyond the recorded facts."
-                ),
+                prompt=completion_prompt,
                 conversation=conversation,
             )
             event.set_extra("provider_request", request)
@@ -6170,6 +6270,7 @@ class GiteeAIImagePlugin(Star):
                 target.source_message_id,
                 normalized_args,
             )
+            silent_ack = self._is_background_silent_ack_enabled()
             record = {
                 "task_id": task_id,
                 "task_kind": "batch",
@@ -6198,6 +6299,7 @@ class GiteeAIImagePlugin(Star):
                 "image_generated": False,
                 "image_sent": False,
                 "delivery_state": "not_started",
+                "ack_state": "suppressed" if silent_ack else "pending",
                 "items": [],
                 "reset_epoch": 0,
             }
@@ -6234,8 +6336,10 @@ class GiteeAIImagePlugin(Star):
                     ),
                 )
 
+            await mark_processing(event)
             event.set_extra("_gitee_bg_ack_task_id", task_id)
             event.set_extra("_gitee_bg_ack_token", stored.get("ack_token", ""))
+            event.set_extra("_gitee_bg_ack_silent", silent_ack)
             response = {
                 "status": "accepted",
                 "task_id": task_id,
@@ -6247,7 +6351,13 @@ class GiteeAIImagePlugin(Star):
                 "mode": str(stored.get("mode") or resolved_mode),
                 "user_prompt": str(stored.get("user_prompt") or prompt),
                 "message": (
-                    "The batch image task was accepted before planning and is now "
+                    "The batch image task was silently accepted before planning and is "
+                    "now running in the background. Do not call send_message_to_user "
+                    "and do not reply to the user yet; end this turn immediately with "
+                    "minimal or empty output. You will respond naturally after the "
+                    "images are sent."
+                    if silent_ack
+                    else "The batch image task was accepted before planning and is now "
                     "running in the background. Respond naturally with the accepted "
                     "count and tell the user they can continue chatting. Do not invent "
                     "child prompts until the planner has stored them."
@@ -6615,6 +6725,10 @@ class GiteeAIImagePlugin(Star):
                 },
                 queue_notification=True,
             )
+            await self._mark_background_source_emoji(
+                target,
+                EmojiID.SUCCESS if sent_count > 0 else EmojiID.FAILED,
+            )
             await self._dispatch_background_completion(manager, record, target)
         except asyncio.CancelledError:
             for child in child_tasks:
@@ -6660,6 +6774,7 @@ class GiteeAIImagePlugin(Star):
                     },
                     queue_notification=True,
                 )
+                await self._mark_background_source_emoji(target, EmojiID.FAILED)
                 await self._dispatch_background_completion(manager, record, target)
         finally:
             await manager.cleanup_task_files(task_id)

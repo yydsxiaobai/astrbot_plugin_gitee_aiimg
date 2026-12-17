@@ -1913,7 +1913,7 @@ class BackgroundImageTaskManager:
     async def mark_ack(self, task_id: str, state: str) -> dict[str, Any]:
         """Update the acceptance acknowledgement state."""
 
-        if state not in {"pending", "decorated", "sent", "unknown"}:
+        if state not in {"pending", "decorated", "sent", "suppressed", "unknown"}:
             raise BackgroundTaskStateError(f"Unknown acknowledgement state: {state}")
         return await self.transition(
             task_id,

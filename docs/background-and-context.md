@@ -12,7 +12,8 @@
     "background_llm_image": {
       "enabled": true,
       "max_running": 2,
-      "max_queued": 16
+      "max_queued": 16,
+      "silent_ack": true
     }
   }
 }
@@ -20,6 +21,7 @@
 
 - `max_running` 是所有单图和 batch child 共用的图片 Provider 并发数，可设置 `1-30`；一般建议从 `2` 开始，再根据机器资源和上游限流情况调整。
 - `max_queued` 按图片张数预留容量。例如一组 `4` 张批量任务会原子占用 `4` 个容量，容量不足时整组拒绝，不会只接一半。
+- `silent_ack` 默认开启：单图与批量后台任务接单时保留表情反馈、屏蔽出图前的第一条接单回复，直接变为“发图 → 再回复”；设为 `false` 可恢复“先回复 → 发图 → 再回复”。
 - Tool 完成参数校验、完整提示词构建和输入图片固化后立即返回，真正的 planner、图片 Provider 调用和发送在后台执行。
 - 用户继续聊天或询问照片时，Bot 能看到任务处于 `planning`、`queued`、`running`、`sending` 或终态，并能读取有界状态摘要；批量完整提示词可由只读 Tool `aiimg_task_status` 分页查询。
 - 图片先作为独立 image-only 消息发送；只有原 conversation 和 ContextAware session 仍安全可用时，Bot 才会进入 Agent pipeline，按当前人格自然说明完成、部分成功或失败。模型请求失败、超时、ContextAware session 已清空或 conversation 已切换时，完成通知会静默终结，不发送固定统计话术，也不影响普通对话。

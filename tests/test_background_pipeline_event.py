@@ -576,6 +576,7 @@ async def test_ack_is_confirmed_only_with_plain_digest_and_transport_send(tmp_pa
     manager = mod.BackgroundImageTaskManager(tmp_path, heartbeat_seconds=60)
     await manager.start()
     plugin = _plugin(mod, manager)
+    plugin.config["features"]["background_llm_image"] = {"silent_ack": False}
     target = _target(mod)
     record, _ = await manager.create_task_record(
         _base_record(manager, "img_ack", target),
@@ -691,6 +692,7 @@ async def test_transport_probe_does_not_confirm_failed_send(tmp_path):
     manager = mod.BackgroundImageTaskManager(tmp_path, heartbeat_seconds=60)
     await manager.start()
     plugin = _plugin(mod, manager)
+    plugin.config["features"]["background_llm_image"] = {"silent_ack": False}
     target = _target(mod)
     record, _ = await manager.create_task_record(
         _base_record(manager, "img_ack_failed_send", target),
@@ -721,6 +723,7 @@ async def test_transport_probe_marks_split_send_partial_failure_unknown(tmp_path
     manager = mod.BackgroundImageTaskManager(tmp_path, heartbeat_seconds=60)
     await manager.start()
     plugin = _plugin(mod, manager)
+    plugin.config["features"]["background_llm_image"] = {"silent_ack": False}
     target = _target(mod)
     record, _ = await manager.create_task_record(
         _base_record(manager, "img_ack_partial_send", target),
@@ -750,6 +753,109 @@ async def test_transport_probe_marks_split_send_partial_failure_unknown(tmp_path
     updated = await manager.get_task(record["task_id"])
     assert updated["ack_state"] == "unknown"
     await manager.cancel_task(record["task_id"], "test cleanup")
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_silent_ack_suppresses_pre_image_reply_and_preserves_state(tmp_path):
+    mod, _ = _load_module()
+    manager = mod.BackgroundImageTaskManager(tmp_path, heartbeat_seconds=60)
+    await manager.start()
+    plugin = _plugin(mod, manager)
+    target = _target(mod)
+    record, _ = await manager.create_task_record(
+        _base_record(manager, "img_silent_ack", target),
+        reservation=1,
+    )
+    event = _Event()
+    event.set_extra("_gitee_bg_ack_task_id", record["task_id"])
+    event.set_result(_Result([mod.Plain("好的，我现在去拍！")]))
+
+    await plugin.suppress_silent_background_ack(event)
+    assert event.is_stopped()
+    assert event.get_result().chain == []
+    assert event.get_extra("_gitee_bg_ack_suppressed", False) is True
+    suppressed = await manager.get_task(record["task_id"])
+    assert suppressed["ack_state"] == "suppressed"
+
+    await plugin.decorate_background_task_result(event)
+    await plugin.arm_background_task_result_transport(event)
+    assert not event.get_extra("_gitee_bg_transport_probe_armed", False)
+
+    await plugin.confirm_background_task_result(event)
+    after = await manager.get_task(record["task_id"])
+    assert after["ack_state"] == "suppressed"
+    await manager.cancel_task(record["task_id"], "test cleanup")
+    await manager.close()
+
+
+@pytest.mark.asyncio
+async def test_silent_ack_marks_processing_emoji_and_completion_prompt(tmp_path):
+    mod, _ = _load_module()
+    manager = mod.BackgroundImageTaskManager(tmp_path, heartbeat_seconds=60)
+    await manager.start()
+    plugin = _plugin(mod, manager)
+    plugin.debouncer = types.SimpleNamespace(
+        llm_tool_is_duplicate=lambda *args: False,
+        hit=lambda *args: False,
+    )
+    target = replace(_target(mod), source_message_id="12345")
+    emoji_calls = []
+
+    class _Bot:
+        async def set_msg_emoji_like(self, **kwargs):
+            emoji_calls.append(kwargs)
+
+    event = _Event()
+    event.message_obj = types.SimpleNamespace(
+        message_id="12345",
+        raw_message={"message_id": 12345},
+    )
+    event.bot = _Bot()
+    plugin.context.adapter.bot = _Bot()
+    provider_release = asyncio.Event()
+
+    async def build_target(self, current_event):
+        return target
+
+    async def blocked_provider(self, current_manager, job):
+        await provider_release.wait()
+        return Path(tmp_path / "never-sent.png"), dict(job.task_meta)
+
+    async def no_images(self, current_event):
+        return False
+
+    plugin._build_background_delivery_target = types.MethodType(build_target, plugin)
+    plugin._execute_prepared_image_job = types.MethodType(blocked_provider, plugin)
+    plugin._has_message_images = types.MethodType(no_images, plugin)
+
+    result = await plugin.aiimg_generate(
+        event,
+        prompt="take a portrait",
+        mode="text",
+        aspect_ratio="3:4",
+        resolution="2K",
+    )
+    payload = json.loads(result.content[0].text)
+    assert payload["status"] == "accepted"
+    assert "silently accepted" in payload["message"]
+    assert event.get_extra("_gitee_bg_ack_silent") is True
+    assert any(
+        call.get("message_id") == 12345
+        and call.get("emoji_id") == mod.EmojiID.PROCESSING
+        for call in emoji_calls
+    )
+    record = await manager.get_task(payload["task_id"])
+    assert record["ack_state"] == "suppressed"
+
+    await plugin._mark_background_source_emoji(target, mod.EmojiID.SUCCESS)
+    assert any(
+        call.get("message_id") == 12345
+        and call.get("emoji_id") == mod.EmojiID.SUCCESS
+        for call in emoji_calls
+    )
+
+    await manager.cancel_task(payload["task_id"], "test cleanup")
     await manager.close()
 
 
